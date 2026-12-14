@@ -316,6 +316,15 @@ def create_parser(prog: str = "karaoke-gen") -> argparse.ArgumentParser:
         help="Optional: Enable TXT ZIP generation during finalisation. Example: --enable_txt",
     )
     finalise_group.add_argument(
+        "--all_videos",
+        action="store_true",
+        help=(
+            "Optional: Also render the instrumental karaoke videos (Karaoke / Final Karaoke lossless, lossy, "
+            "720p) and run CDG/TXT/distribution. By default (fork) only the '(With Vocals).mp4' video, "
+            "lyrics over the original track, is produced. Example: --all_videos"
+        ),
+    )
+    finalise_group.add_argument(
         "--no-video",
         action="store_true",
         help="Optional: Skip video encoding and distribution, generate only CDG/TXT packages. Example: --no-video --enable_cdg",

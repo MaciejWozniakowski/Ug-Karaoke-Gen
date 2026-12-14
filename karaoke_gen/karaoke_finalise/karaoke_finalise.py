@@ -52,6 +52,7 @@ class KaraokeFinalise:
         no_video=False,  # Skip video encoding and distribution
         is_duet=False,  # Multi-singer / duet rendering for CDG
         duet_corrections_json_path=None,  # Local path to corrections JSON with per-segment singer tags
+        with_vocals_only=False,  # Only produce the (With Vocals).mp4; skip the instrumental karaoke videos
     ):
         self.log_level = log_level
         self.log_formatter = log_formatter
@@ -115,6 +116,7 @@ class KaraokeFinalise:
         self.selected_instrumental_file = selected_instrumental_file
         self.countdown_padding_seconds = countdown_padding_seconds
         self.no_video = no_video
+        self.with_vocals_only = with_vocals_only
         self.is_duet = is_duet
         self.duet_corrections_json_path = duet_corrections_json_path
 
@@ -639,6 +641,50 @@ class KaraokeFinalise:
         response = requests.post(webhook_url, json=data)
         response.raise_for_status()  # This will raise an exception if the request failed
         self.logger.info("Message posted to Discord")
+
+    def process_with_vocals_only(self):
+        """Produce only the sing-along "(With Vocals).mp4" (lyrics over the original track).
+
+        Skips the instrumental remux, the title/end screen encodes (Final Karaoke
+        lossless/lossy/720p), CDG/TXT packages and distribution.
+        """
+        self.logger.info("With-vocals-only mode: producing just the (With Vocals).mp4 video")
+
+        # Prefer a freshly rendered MKV/MOV over an MP4 left from an earlier run
+        files = os.listdir(".")
+        with_vocals_file = None
+        for key in ("with_vocals_mkv", "with_vocals_mov", "with_vocals_mp4"):
+            matches = sorted(f for f in files if f.endswith(self.suffixes[key]))
+            if matches:
+                with_vocals_file = matches[0]
+                break
+        if with_vocals_file is None:
+            with_vocals_file = self.find_with_vocals_file()  # handles (Karaoke).* renames and the error message
+
+        base_name, artist, title = self.get_names_from_withvocals(with_vocals_file)
+        output_mp4 = self.prepare_output_filenames(base_name)["with_vocals_mp4"]
+
+        if with_vocals_file.endswith(".mp4"):
+            self.logger.info(f"Video is already an MP4: {with_vocals_file}")
+            output_mp4 = with_vocals_file
+        else:
+            self.convert_mov_to_mp4(with_vocals_file, output_mp4)
+            if not self.dry_run and os.path.isfile(output_mp4) and os.path.isfile(with_vocals_file):
+                self.logger.info(f"Deleting source video after converting it to MP4: {with_vocals_file}")
+                os.remove(with_vocals_file)
+
+        if self.enable_cdg or self.enable_txt or self.youtube_client_secrets_file or self.organised_dir:
+            self.logger.warning(
+                "With-vocals-only mode skips CDG/TXT packages, YouTube upload and organising; "
+                "pass --all_videos to run the full finalisation."
+            )
+
+        return {
+            "artist": artist,
+            "title": title,
+            "video_with_vocals": output_mp4,
+            "with_vocals_only": True,
+        }
 
     def find_with_vocals_file(self):
         self.logger.info("Finding input file ending in (With Vocals).mov/.mp4/.mkv or (Karaoke).mov/.mp4/.mkv")
@@ -1916,6 +1962,9 @@ class KaraokeFinalise:
 
         # Check required input files and parameters exist, get user to confirm features before proceeding
         self.validate_input_parameters_for_features()
+
+        if self.with_vocals_only and not self.no_video:
+            return self.process_with_vocals_only()
 
         # When --no-video is set, we don't have a (With Vocals).mkv file
         # Extract artist/title from the current directory name instead

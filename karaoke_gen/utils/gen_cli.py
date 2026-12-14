@@ -581,10 +581,14 @@ async def async_main():
             cdg_styles=cdg_styles,
             keep_brand_code=True,  # Always keep brand code in edit mode
             non_interactive=args.yes,
+            with_vocals_only=not getattr(args, "all_videos", False),
         )
         
         try:
             final_track = kfinalise.process(replace_existing=True)  # Replace existing YouTube video
+            if final_track.get("with_vocals_only"):
+                _log_with_vocals_only_summary(logger, final_track)
+                return
             logger.info(f"Successfully completed editing lyrics for: {artist} - {title}")
             
             # Display summary of outputs
@@ -694,10 +698,14 @@ async def async_main():
             cdg_styles=cdg_styles,
             keep_brand_code=getattr(args, 'keep_brand_code', False),
             non_interactive=args.yes,
+            with_vocals_only=not getattr(args, "all_videos", False),
         )
         
         try:
             track = kfinalise.process()
+            if track.get("with_vocals_only"):
+                _log_with_vocals_only_summary(logger, track)
+                return
             logger.info(f"Successfully completed finalisation for: {track['artist']} - {track['title']}")
             
             # Display summary of outputs
@@ -1168,10 +1176,14 @@ async def async_main():
             no_video=args.no_video,
             is_duet=_is_duet,
             duet_corrections_json_path=duet_corrections_json_path,
+            with_vocals_only=not getattr(args, "all_videos", False),
         )
 
         try:
             final_track = kfinalise.process()
+            if final_track.get("with_vocals_only"):
+                _log_with_vocals_only_summary(logger, final_track)
+                return
             logger.info(f"Successfully completed processing: {final_track['artist']} - {final_track['title']}")
             
             # Display summary of outputs
@@ -1232,6 +1244,13 @@ async def async_main():
             raise e
         
         return
+
+
+def _log_with_vocals_only_summary(logger, track):
+    logger.info("Karaoke generation complete! Output file:")
+    logger.info(f"Track: {track['artist']} - {track['title']}")
+    logger.info(f" Video With Vocals: {os.path.abspath(track['video_with_vocals'])}")
+    logger.info("(Instrumental karaoke videos skipped; pass --all_videos to render them too)")
 
 
 def main():
