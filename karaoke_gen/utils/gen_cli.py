@@ -848,6 +848,8 @@ async def async_main():
         backing_vocals_models=args.backing_vocals_models,
         other_stems_models=args.other_stems_models,
         model_file_dir=args.model_file_dir,
+        transcribe_from=args.transcribe_from,
+        transcription_dereverb_model=args.transcription_dereverb_model,
         existing_instrumental=args.existing_instrumental,
         skip_separation=args.skip_separation,
         lyrics_artist=args.lyrics_artist,

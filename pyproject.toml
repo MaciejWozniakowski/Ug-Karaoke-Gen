@@ -44,6 +44,9 @@ google-auth-httplib2 = "0.3.0"
 thefuzz = ">=0.22"
 numpy = ">=2"
 audio-separator = { version = ">=0.43.0", extras = ["cpu"] }
+# audio-separator imports audioread but newer librosa no longer pulls it in transitively;
+# without it `from audio_separator.separator import Separator` fails.
+audioread = ">=3.0"
 lyrics-converter = ">=0.2.1"
 # lyrics_transcriber is now a subpackage of karaoke_gen (karaoke_gen/lyrics_transcriber/)
 # Dependencies from vendored lyrics_transcriber:

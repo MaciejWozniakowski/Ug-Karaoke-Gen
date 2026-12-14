@@ -73,6 +73,11 @@ class KaraokePrep:
         skip_transcription_review=False,
         render_video=True,
         subtitle_offset_ms=0,
+        # Which audio the transcriber hears: "vocals" (separated, optionally
+        # de-reverbed vocal stem; transcription waits for separation) or "mix"
+        # (original full mix, transcription runs in parallel with separation).
+        transcribe_from="vocals",
+        transcription_dereverb_model="dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
         # Style Configuration
         style_params_json=None,
         style_overrides=None,
@@ -135,6 +140,13 @@ class KaraokePrep:
         # Audio Config - Keep needed ones
         self.existing_instrumental = existing_instrumental # Used in prep_single_track logic
         self.skip_separation = skip_separation # Used in prep_single_track logic
+        if transcribe_from not in ("vocals", "mix"):
+            raise ValueError(f"transcribe_from must be 'vocals' or 'mix', got {transcribe_from!r}")
+        self.transcribe_from = transcribe_from
+        # "none" / empty disables de-reverb
+        if transcription_dereverb_model and str(transcription_dereverb_model).lower() == "none":
+            transcription_dereverb_model = None
+        self.transcription_dereverb_model = transcription_dereverb_model
         self.model_file_dir = model_file_dir # Passed to AudioProcessor
 
         # Style Config - Keep needed ones
@@ -572,28 +584,12 @@ class KaraokePrep:
 
                 self.logger.info("=== Starting Parallel Processing ===")
 
-                if not self.skip_lyrics:
-                    self.logger.info("Creating transcription future...")
-                    # Run transcription in a separate thread
-                    transcription_future = asyncio.create_task(
-                        asyncio.to_thread(
-                            # Delegate to LyricsProcessor - pass original artist/title for filenames, lyrics_artist/lyrics_title for processing
-                            self.lyrics_processor.transcribe_lyrics, 
-                            processed_track["input_audio_wav"], 
-                            self.artist,  # Original artist for filename generation
-                            self.title,   # Original title for filename generation  
-                            track_output_dir,
-                            lyrics_artist,  # Lyrics artist for processing
-                            lyrics_title    # Lyrics title for processing
-                        )
-                    )
-                    self.logger.info(f"Transcription future created, type: {type(transcription_future)}")
-
                 # Default to a placeholder task if separation won't run
                 separation_future = asyncio.create_task(asyncio.sleep(0))
+                separation_will_run = not self.skip_separation and not self.existing_instrumental
 
                 # Only create real separation future if not skipping AND no existing instrumental provided
-                if not self.skip_separation and not self.existing_instrumental:
+                if separation_will_run:
                     self.logger.info("Creating separation future (not skipping and no existing instrumental)...")
                     # Run separation in a separate thread
                     separation_future = asyncio.create_task(
@@ -610,6 +606,40 @@ class KaraokePrep:
                      self.logger.info(f"Skipping separation future creation because existing instrumental was provided: {self.existing_instrumental}")
                 elif self.skip_separation: # Check this condition explicitly for clarity
                      self.logger.info("Skipping separation future creation because skip_separation is True.")
+
+                transcribe_vocals = self.transcribe_from == "vocals"
+                if transcribe_vocals and not separation_will_run:
+                    self.logger.warning(
+                        "transcribe_from='vocals' but separation is not running "
+                        "(skip_separation or existing_instrumental set); transcribing the full mix instead."
+                    )
+                    transcribe_vocals = False
+
+                async def run_transcription():
+                    transcription_audio = None
+                    if transcribe_vocals:
+                        self.logger.info("Waiting for separation so transcription can use the vocal stem...")
+                        transcription_audio = await self._prepare_transcription_audio(
+                            separation_future, artist_title, track_output_dir
+                        )
+                    # Delegate to LyricsProcessor - pass original artist/title for filenames, lyrics_artist/lyrics_title for processing
+                    return await asyncio.to_thread(
+                        self.lyrics_processor.transcribe_lyrics,
+                        processed_track["input_audio_wav"],
+                        self.artist,  # Original artist for filename generation
+                        self.title,   # Original title for filename generation
+                        track_output_dir,
+                        lyrics_artist,  # Lyrics artist for processing
+                        lyrics_title,   # Lyrics title for processing
+                        transcription_audio_wav=transcription_audio,
+                    )
+
+                if not self.skip_lyrics:
+                    self.logger.info(
+                        f"Creating transcription future (transcribing from: {'vocal stem' if transcribe_vocals else 'full mix'})..."
+                    )
+                    transcription_future = asyncio.create_task(run_transcription())
+                    self.logger.info(f"Transcription future created, type: {type(transcription_future)}")
 
                 self.logger.info("About to await both operations with asyncio.gather...")
                 # Wait for both operations to complete
@@ -1034,6 +1064,54 @@ class KaraokePrep:
             # Remove signal handlers
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(sig)
+
+    async def _prepare_transcription_audio(self, separation_future, artist_title, track_output_dir):
+        """Wait for separation and return the audio the transcriber should hear.
+
+        Returns the de-reverbed vocal stem, or the raw vocal stem if de-reverb is
+        disabled or fails, or None (meaning: transcribe the full mix) if separation
+        failed or produced no vocals. Never raises for separation problems: those
+        are reported by the separation result handling in prep_single_track.
+        """
+        try:
+            separation_results = await separation_future
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self.logger.warning(f"Separation failed ({e}); transcribing the full mix instead.")
+            return None
+
+        vocals_path = None
+        if isinstance(separation_results, dict):
+            vocals_path = separation_results.get("clean_instrumental", {}).get("vocals")
+        if not vocals_path or not os.path.isfile(vocals_path):
+            self.logger.warning(
+                f"No vocal stem found in separation results (got {vocals_path!r}); transcribing the full mix instead."
+            )
+            return None
+
+        if not self.transcription_dereverb_model:
+            self.logger.info(f"Transcribing from vocal stem (de-reverb disabled): {vocals_path}")
+            return vocals_path
+
+        try:
+            dry_path = await asyncio.to_thread(
+                self.audio_processor.dereverb_vocals,
+                vocals_path,
+                self.transcription_dereverb_model,
+                artist_title,
+                track_output_dir,
+            )
+        except Exception as e:
+            self.logger.warning(f"De-reverb failed ({e}); transcribing the raw vocal stem instead.")
+            return vocals_path
+
+        if not dry_path:
+            self.logger.warning("De-reverb produced no dry stem; transcribing the raw vocal stem instead.")
+            return vocals_path
+
+        self.logger.info(f"Transcribing from de-reverbed vocal stem: {dry_path}")
+        return dry_path
 
     async def shutdown(self, signal_received):
         """Handle shutdown signals gracefully."""

@@ -67,6 +67,7 @@ class LocalWhisperTranscriber(BaseTranscriber):
 
         # Lazy-loaded model instance (loaded on first use)
         self._model = None
+        self._model_device = None  # device the model actually ended up on
         self._whisper_module = None
 
         self.logger.debug(
@@ -111,8 +112,33 @@ class LocalWhisperTranscriber(BaseTranscriber):
             self.logger.warning("PyTorch not available, defaulting to CPU")
             return "cpu"
 
+    @staticmethod
+    def _is_out_of_memory(error: BaseException) -> bool:
+        """True for CUDA out-of-memory errors (torch.OutOfMemoryError is a RuntimeError)."""
+        return "out of memory" in str(error).lower()
+
+    def _can_fall_back_to_cpu(self, device: str) -> bool:
+        """Only fall back when the GPU was auto-detected, never when the user forced a device."""
+        return device == "cuda" and not self.config.device
+
+    @staticmethod
+    def _free_cuda_memory() -> None:
+        try:
+            import gc
+            import torch
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
     def _load_model(self):
-        """Load the Whisper model (lazy loading on first use)."""
+        """Load the Whisper model (lazy loading on first use).
+
+        If the GPU was auto-detected and the model doesn't fit in its memory, falls
+        back to loading on CPU instead of failing.
+        """
         if self._model is not None:
             return self._model
 
@@ -122,28 +148,43 @@ class LocalWhisperTranscriber(BaseTranscriber):
         self._whisper_module = whisper
 
         device = self._get_device()
-        self.logger.info(f"Loading Whisper model '{self.config.model_size}' on device '{device}'...")
-
         try:
-            # Load model with optional custom cache directory
-            download_root = self.config.cache_dir
-            self._model = whisper.load_model(
-                self.config.model_size,
-                device=device,
-                download_root=download_root,
-            )
-            self.logger.info(f"Whisper model '{self.config.model_size}' loaded successfully")
-            return self._model
+            self._model = self._load_model_on(device)
+            self._model_device = device
         except RuntimeError as e:
-            if "out of memory" in str(e).lower() or "CUDA" in str(e):
+            if not self._is_out_of_memory(e):
+                raise TranscriptionError(f"Failed to load Whisper model: {e}") from e
+            if not self._can_fall_back_to_cpu(device):
                 raise TranscriptionError(
                     f"GPU out of memory loading model '{self.config.model_size}'. "
                     "Try using a smaller model (set WHISPER_MODEL_SIZE=small or tiny) "
                     "or force CPU mode (set WHISPER_DEVICE=cpu)"
                 ) from e
-            raise TranscriptionError(f"Failed to load Whisper model: {e}") from e
+            self.logger.warning(
+                f"Whisper model '{self.config.model_size}' does not fit in GPU memory ({e.__class__.__name__}); "
+                "falling back to CPU. This is slower; set WHISPER_DEVICE=cpu to skip the GPU attempt, "
+                "or WHISPER_MODEL_SIZE=small to try a model that fits."
+            )
+            self._free_cuda_memory()
+            try:
+                self._model = self._load_model_on("cpu")
+                self._model_device = "cpu"
+            except Exception as cpu_error:
+                raise TranscriptionError(f"Failed to load Whisper model on CPU: {cpu_error}") from cpu_error
         except Exception as e:
             raise TranscriptionError(f"Failed to load Whisper model: {e}") from e
+
+        return self._model
+
+    def _load_model_on(self, device: str):
+        self.logger.info(f"Loading Whisper model '{self.config.model_size}' on device '{device}'...")
+        model = self._whisper_module.load_model(
+            self.config.model_size,
+            device=device,
+            download_root=self.config.cache_dir,  # optional custom cache directory
+        )
+        self.logger.info(f"Whisper model '{self.config.model_size}' loaded successfully on '{device}'")
+        return model
 
     def _perform_transcription(self, audio_filepath: str) -> Dict[str, Any]:
         """
@@ -160,36 +201,43 @@ class LocalWhisperTranscriber(BaseTranscriber):
         # Load model if not already loaded
         model = self._load_model()
 
+        # Perform transcription with word-level timestamps
+        transcribe_kwargs = {
+            "verbose": False,
+        }
+
+        # Add language if specified
+        if self.config.language:
+            transcribe_kwargs["language"] = self.config.language
+
+        self.logger.debug(f"Transcribing with options: {transcribe_kwargs}")
         try:
-            # Perform transcription with word-level timestamps
-            transcribe_kwargs = {
-                "verbose": False,
-            }
-
-            # Add language if specified
-            if self.config.language:
-                transcribe_kwargs["language"] = self.config.language
-
-            self.logger.debug(f"Transcribing with options: {transcribe_kwargs}")
-            result = self._whisper_module.transcribe_timestamped(
-                model,
-                audio_filepath,
-                **transcribe_kwargs,
-            )
-
-            self.logger.info("Local Whisper transcription completed successfully")
-            return result
-
+            result = self._whisper_module.transcribe_timestamped(model, audio_filepath, **transcribe_kwargs)
         except RuntimeError as e:
-            if "out of memory" in str(e).lower():
+            if not self._is_out_of_memory(e):
+                raise TranscriptionError(f"Transcription failed: {e}") from e
+            if not self._can_fall_back_to_cpu(self._model_device):
                 raise TranscriptionError(
                     f"GPU out of memory during transcription. "
                     "Try using a smaller model (WHISPER_MODEL_SIZE=small) "
                     "or force CPU mode (WHISPER_DEVICE=cpu)"
                 ) from e
-            raise TranscriptionError(f"Transcription failed: {e}") from e
+            self.logger.warning(
+                "GPU ran out of memory during Whisper transcription; moving the model to CPU and retrying. "
+                "Set WHISPER_DEVICE=cpu to skip the GPU attempt."
+            )
+            try:
+                self._model = model.to("cpu")
+                self._model_device = "cpu"
+                self._free_cuda_memory()
+                result = self._whisper_module.transcribe_timestamped(self._model, audio_filepath, **transcribe_kwargs)
+            except Exception as cpu_error:
+                raise TranscriptionError(f"Transcription failed on CPU fallback: {cpu_error}") from cpu_error
         except Exception as e:
             raise TranscriptionError(f"Transcription failed: {e}") from e
+
+        self.logger.info("Local Whisper transcription completed successfully")
+        return result
 
     def _convert_result_format(self, raw_data: Dict[str, Any]) -> TranscriptionData:
         """

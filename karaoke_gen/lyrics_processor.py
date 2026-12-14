@@ -254,7 +254,7 @@ class LyricsProcessor:
         )
 
     def transcribe_lyrics(self, input_audio_wav, artist, title, track_output_dir, lyrics_artist=None, lyrics_title=None,
-                          agentic_deadline: Optional[float] = None):
+                          agentic_deadline: Optional[float] = None, transcription_audio_wav=None):
         """
         Transcribe lyrics for a track.
 
@@ -267,6 +267,9 @@ class LyricsProcessor:
             lyrics_title: Title for lyrics processing (defaults to title if None)
             agentic_deadline: Optional Unix timestamp. If agentic correction is still
                 running after this time, it will abort and return uncorrected results.
+            transcription_audio_wav: Optional audio to transcribe instead of input_audio_wav
+                (e.g. the isolated vocal stem). input_audio_wav is still used for review
+                playback and outputs.
 
         Raises:
             ValueError: If transcription is enabled but no providers are configured
@@ -398,9 +401,11 @@ class LyricsProcessor:
         self.logger.info("Deferring countdown and video rendering to post-review phase")
 
         # Check if auto-correction should be skipped
-        # This is controlled by SKIP_CORRECTION env var, defaulting to True
-        # When True, raw transcription goes directly to human review without automatic fixes
-        skip_correction = os.getenv("SKIP_CORRECTION", "true").lower() in ("true", "1", "yes")
+        # This is controlled by SKIP_CORRECTION env var. This fork defaults it to False so
+        # fetched reference lyrics (LRCLIB etc.) are used to fix transcription mistakes,
+        # which matters for hard-to-transcribe vocals. Set SKIP_CORRECTION=true to send the
+        # raw transcription straight to human review (upstream default).
+        skip_correction = os.getenv("SKIP_CORRECTION", "false").lower() in ("true", "1", "yes")
         if skip_correction:
             self.logger.info("Auto-correction disabled (SKIP_CORRECTION=true) - raw transcription will go to human review")
 
@@ -427,6 +432,7 @@ class LyricsProcessor:
         # Initialize transcriber with new config objects - use PROCESSING artist/title for lyrics work
         transcriber = LyricsTranscriber(
             audio_filepath=input_audio_wav,
+            transcription_audio_filepath=transcription_audio_wav,
             artist=processing_artist,  # Use lyrics_artist for processing
             title=processing_title,   # Use lyrics_title for processing
             transcriber_config=transcriber_config,

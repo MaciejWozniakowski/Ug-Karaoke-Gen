@@ -8,6 +8,7 @@ from karaoke_gen.lyrics_transcriber.transcribers.base_transcriber import BaseTra
 from karaoke_gen.lyrics_transcriber.transcribers.audioshake import AudioShakeTranscriber, AudioShakeConfig
 from karaoke_gen.lyrics_transcriber.transcribers.whisper import WhisperTranscriber, WhisperConfig
 from karaoke_gen.lyrics_transcriber.transcribers.local_whisper import LocalWhisperTranscriber, LocalWhisperConfig
+from karaoke_gen.lyrics_transcriber.transcribers.reference_aligner import ReferenceAligner
 from karaoke_gen.lyrics_transcriber.lyrics.base_lyrics_provider import BaseLyricsProvider, LyricsProviderConfig
 from karaoke_gen.lyrics_transcriber.lyrics.genius import GeniusProvider
 from karaoke_gen.lyrics_transcriber.lyrics.spotify import SpotifyProvider
@@ -74,7 +75,16 @@ class LyricsTranscriber:
         logger: Optional[logging.Logger] = None,
         log_level: int = logging.DEBUG,
         log_formatter: Optional[logging.Formatter] = None,
+        transcription_audio_filepath: Optional[str] = None,
     ):
+        """
+        Args:
+            audio_filepath: The song's audio. Used for review playback, preview
+                videos and output generation.
+            transcription_audio_filepath: Optional separate audio fed only to the
+                transcribers (e.g. an isolated, de-reverbed vocal stem). Must be
+                time-aligned with audio_filepath. Defaults to audio_filepath.
+        """
         # Set up logging
         self.logger = logger or logging.getLogger(__name__)
         if not logger:
@@ -104,6 +114,7 @@ class LyricsTranscriber:
 
         # Basic settings with sanitized filenames
         self.audio_filepath = audio_filepath
+        self.transcription_audio_filepath = transcription_audio_filepath
         self.artist = artist
         self.title = title
         self.output_prefix = self._create_sanitized_output_prefix(artist, title)
@@ -474,9 +485,15 @@ class LyricsTranscriber:
             self.logger.info(f"Starting transcription with providers: {provider_names}")
             self._log_provider_configuration_status()
 
+        transcription_audio = self.transcription_audio_filepath or self.audio_filepath
+        self.logger.info(f"Transcription input audio: {transcription_audio}")
+
+        if self._align_reference_lyrics(transcription_audio):
+            return
+
         for name, transcriber_info in self.transcribers.items():
             self.logger.info(f"Running transcription with {name}")
-            result = transcriber_info["instance"].transcribe(self.audio_filepath)
+            result = transcriber_info["instance"].transcribe(transcription_audio)
             if result:
                 # Add the transcriber name and priority to the result
                 self.results.transcription_results.append(
@@ -489,6 +506,69 @@ class LyricsTranscriber:
                 "No successful transcriptions from any provider. "
                 "Check that your API tokens are valid and the services are accessible."
             )
+
+    # Preferred reference for alignment: a user-supplied file first, then curated sources
+    ALIGNMENT_SOURCE_PREFERENCE = ["file", "musixmatch", "spotify", "lrclib", "genius"]
+
+    def _select_alignment_reference(self) -> Optional[LyricsData]:
+        """The synced reference lyrics to align, or None if no source has line timestamps."""
+        sources = sorted(
+            self.results.lyrics_results.items(),
+            key=lambda item: self.ALIGNMENT_SOURCE_PREFERENCE.index(item[0])
+            if item[0] in self.ALIGNMENT_SOURCE_PREFERENCE
+            else len(self.ALIGNMENT_SOURCE_PREFERENCE),
+        )
+        for _, lyrics in sources:
+            if ReferenceAligner.has_line_timings(lyrics):
+                return lyrics
+        return None
+
+    def _align_reference_lyrics(self, audio_filepath: str) -> bool:
+        """Time the synced reference lyrics to the audio instead of transcribing.
+
+        Returns True if it produced the transcription (normal transcribers are then skipped),
+        False to fall back to transcription + correction.
+        """
+        if not self.transcriber_config.align_reference_lyrics:
+            return False
+        reference = self._select_alignment_reference()
+        if reference is None:
+            if self.results.lyrics_results:
+                self.logger.info(
+                    "Reference lyrics have no line timestamps; using transcription + correction instead of alignment"
+                )
+            return False
+
+        aligner = ReferenceAligner(
+            cache_dir=self.output_config.cache_dir,
+            config=LocalWhisperConfig(
+                model_size=self.transcriber_config.local_whisper_model_size,
+                device=self.transcriber_config.local_whisper_device,
+                cache_dir=self.transcriber_config.local_whisper_cache_dir,
+                language=self.transcriber_config.local_whisper_language,
+            ),
+            logger=self.logger,
+        )
+        self.logger.info(
+            f"Aligning reference lyrics from '{reference.source}' to the audio "
+            "(text comes from the reference; Whisper only sets the timing)"
+        )
+        try:
+            result = aligner.align(audio_filepath, reference)
+        except Exception as e:
+            self.logger.warning(f"Reference lyrics alignment failed ({e}); falling back to transcription")
+            result = None
+        finally:
+            # free the model before a fallback transcriber loads its own
+            aligner._model = None
+            aligner._free_cuda_memory()
+
+        if result is None:
+            return False
+        self.results.transcription_results.append(
+            TranscriptionResult(name="reference_aligned", priority=0, result=result)
+        )
+        return True
 
     def _log_provider_configuration_status(self) -> None:
         """Log detailed configuration status for each potential transcription provider."""

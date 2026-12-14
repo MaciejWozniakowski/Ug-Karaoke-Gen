@@ -79,6 +79,8 @@ def mock_base_args():
         backing_vocals_models=["mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"],
         other_stems_models=["htdemucs_6s.yaml"],
         model_file_dir="/tmp/audio-separator-models", # Default value might vary
+        transcribe_from="vocals",
+        transcription_dereverb_model="dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
         existing_instrumental=None,
         instrumental_format="flac",
         lyrics_artist=None,

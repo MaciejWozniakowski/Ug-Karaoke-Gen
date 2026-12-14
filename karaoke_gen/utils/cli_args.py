@@ -188,6 +188,28 @@ def create_parser(prog: str = "karaoke-gen") -> argparse.ArgumentParser:
         help="Optional: List of models for other stems separation (default: %(default)s).",
     )
 
+    audio_group.add_argument(
+        "--transcribe_from",
+        choices=["vocals", "mix"],
+        default="vocals",
+        help=(
+            "Optional: Which audio the lyrics transcriber hears (default: %(default)s). "
+            "'vocals' waits for separation and transcribes the isolated (and de-reverbed) vocal stem, "
+            "which is more reliable on beat-heavy, reverb-heavy or autotuned tracks. "
+            "'mix' transcribes the original full mix in parallel with separation (faster, upstream behaviour)."
+        ),
+    )
+    audio_group.add_argument(
+        "--transcription_dereverb_model",
+        default="dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
+        help=(
+            "Optional: audio-separator model used to strip reverb/echo from the vocal stem before "
+            "transcription, when --transcribe_from=vocals (default: %(default)s). "
+            "Pass 'none' to transcribe the raw vocal stem. Alternatives: "
+            "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt, UVR-DeEcho-DeReverb.pth."
+        ),
+    )
+
     default_model_dir_unix = "/tmp/audio-separator-models/"
     if os.name == "posix" and os.path.exists(default_model_dir_unix):
         default_model_dir = default_model_dir_unix

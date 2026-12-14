@@ -58,12 +58,34 @@ def _import_remote_client_cls():
         return None
 
 
+# Why `from audio_separator.separator import Separator` failed, if it did. Usually a
+# missing transitive dependency (e.g. audioread), not audio-separator itself.
+_separator_import_error = None
+
+
 def _import_separator_cls():
+    global _separator_import_error
     try:
         from audio_separator.separator import Separator as cls
+        _separator_import_error = None
         return cls
-    except ImportError:
+    except ImportError as e:
+        _separator_import_error = e
         return None
+
+
+def _separator_unavailable_message():
+    """Explain why the local separator can't be used, including the real import error."""
+    err = _separator_import_error
+    if err is None:
+        return "audio-separator package not installed. Install with: pip install audio-separator[gpu]"
+    missing = getattr(err, "name", None)
+    if missing and not missing.startswith("audio_separator"):
+        return (
+            f"audio-separator is installed but failed to import: {err}. "
+            f"Install the missing dependency with: pip install {missing}"
+        )
+    return f"audio-separator failed to import: {err}. Install with: pip install audio-separator[gpu]"
 
 
 def _remote_client_cls():
@@ -292,9 +314,7 @@ class AudioProcessor:
                            "Set this environment variable to use remote GPU processing.")
         
         if not _separator_available():
-            raise ImportError(
-                "audio-separator package not installed. Install with: pip install audio-separator[gpu]"
-            )
+            raise ImportError(_separator_unavailable_message())
 
         self.logger.info(f"Starting local audio separation process for {artist_title}")
 
@@ -805,6 +825,82 @@ class AudioProcessor:
                     result[matching_bv_model]["backing_vocals"] = target_path
         
         return result
+
+    # Stem tags (lowercased, separators stripped) that de-reverb / de-echo models
+    # use for the dry output. Models disagree: anvuew's MelBand uses "noreverb",
+    # UVR VR models use "No Reverb" / "No Echo", others use "Dry".
+    DRY_STEM_TAGS = {"noreverb", "dry", "noecho", "noreverbnoecho", "dereverb", "deecho"}
+    WET_STEM_TAGS = {"reverb", "echo", "wet", "reverbecho"}
+
+    @staticmethod
+    def _stem_tag(path):
+        """Return the normalized stem tag from an audio-separator output filename.
+
+        audio-separator names outputs "{base}_({Stem})_{model}.{ext}"; the tag is
+        the text inside the last "_(...)_".
+        """
+        basename = os.path.basename(path).lower()
+        start = basename.rfind("_(")
+        end = basename.find(")_", start) if start >= 0 else -1
+        if start < 0 or end < 0:
+            return ""
+        return "".join(ch for ch in basename[start + 2:end] if ch.isalnum())
+
+    def dereverb_vocals(self, vocals_path, model_name, artist_title, track_output_dir):
+        """Remove reverb/echo from an isolated vocal stem to help transcription.
+
+        Returns the path to the dry vocals, or None if de-reverb did not produce
+        a recognizable dry stem. The result is cached in the stems directory, so
+        re-runs skip the model.
+        """
+        if not vocals_path or not os.path.isfile(vocals_path):
+            raise ValueError(f"Vocals file not found for de-reverb: {vocals_path}")
+
+        stems_dir = self._create_stems_directory(track_output_dir)
+        dry_path = os.path.join(
+            stems_dir, f"{artist_title} (Vocals Dereverb {model_name}).{self.lossless_output_format.lower()}"
+        )
+        if self._file_exists(dry_path):
+            self.logger.info(f"Using cached de-reverbed vocals: {dry_path}")
+            return dry_path
+
+        if not _separator_available():
+            raise ImportError(f"Cannot de-reverb vocals: {_separator_unavailable_message()}")
+
+        self.logger.info(f"De-reverbing vocals with {model_name}: {vocals_path}")
+        with tempfile.TemporaryDirectory(dir=stems_dir) as work_dir:
+            separator = _separator_cls()(
+                log_level=self.log_level,
+                log_formatter=self.log_formatter,
+                model_file_dir=self.model_file_dir,
+                output_format=self.lossless_output_format,
+                output_dir=work_dir,
+                **_separator_kwargs(),
+            )
+            separator.load_model(model_filename=model_name)
+            output_files = separator.separate(vocals_path)
+            # Separator may return bare filenames relative to output_dir
+            output_files = [f if os.path.isabs(f) else os.path.join(work_dir, f) for f in output_files]
+            self.logger.debug(f"De-reverb output files: {output_files}")
+
+            chosen = next((f for f in output_files if self._stem_tag(f) in self.DRY_STEM_TAGS), None)
+            if chosen is None:
+                # Two-stem model with an unfamiliar dry name: take whichever isn't the wet stem
+                not_wet = [f for f in output_files if self._stem_tag(f) not in self.WET_STEM_TAGS]
+                if len(output_files) == 2 and len(not_wet) == 1:
+                    chosen = not_wet[0]
+
+            if chosen is None:
+                self.logger.warning(
+                    f"Could not identify the dry stem among de-reverb outputs "
+                    f"{[os.path.basename(f) for f in output_files]}"
+                )
+                return None
+
+            shutil.move(chosen, dry_path)
+
+        self.logger.info(f"De-reverbed vocals written to: {dry_path}")
+        return dry_path
 
     def _create_stems_directory(self, track_output_dir):
         stems_dir = os.path.join(track_output_dir, "stems")

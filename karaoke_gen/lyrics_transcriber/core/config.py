@@ -19,6 +19,13 @@ class TranscriberConfig:
     local_whisper_cache_dir: Optional[str] = field(default_factory=lambda: os.getenv("WHISPER_CACHE_DIR"))
     local_whisper_language: Optional[str] = field(default_factory=lambda: os.getenv("WHISPER_LANGUAGE"))
 
+    # Fork: when the reference lyrics are synced (LRC line timestamps), take their text
+    # verbatim and only use Whisper to time the words (forced alignment), instead of
+    # transcribing and correcting. Set ALIGN_REFERENCE_LYRICS=false for the upstream behaviour.
+    align_reference_lyrics: bool = field(
+        default_factory=lambda: os.getenv("ALIGN_REFERENCE_LYRICS", "true").lower() in ("true", "1", "yes")
+    )
+
 
 @dataclass
 class LyricsConfig:
