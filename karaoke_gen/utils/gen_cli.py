@@ -28,6 +28,7 @@ from karaoke_gen.lyrics_transcriber.output.countdown_processor import CountdownP
 from karaoke_gen.lyrics_transcriber.output.generator import OutputGenerator
 from karaoke_gen.utils import sanitize_filename
 from .cli_args import create_parser, process_style_overrides, is_url, is_file
+from karaoke_gen.vocal_mix import resolve_vocals_mix_audio
 
 
 def _resolve_path_for_cwd(path: str, track_dir: str) -> str:
@@ -858,6 +859,7 @@ async def async_main():
         model_file_dir=args.model_file_dir,
         transcribe_from=args.transcribe_from,
         transcription_dereverb_model=args.transcription_dereverb_model,
+        vocals_volume=args.vocals_volume,
         existing_instrumental=args.existing_instrumental,
         skip_separation=args.skip_separation,
         lyrics_artist=args.lyrics_artist,
@@ -876,6 +878,13 @@ async def async_main():
     )
     # No await needed for constructor
     kprep = kprep_coroutine
+
+    # KaraokePrep writes --style_override values into a temporary style file; the review and
+    # the post-review video render must use that file too, or overrides such as
+    # karaoke.background_image are silently dropped from the final video.
+    effective_style_params_json = getattr(kprep, "style_params_json", None) or args.style_params_json
+    if not isinstance(effective_style_params_json, str):
+        effective_style_params_json = args.style_params_json
 
     # Create final tracks data structure
     try:
@@ -978,7 +987,7 @@ async def async_main():
                 track_dir=track_dir,
                 corrections_json_path=corrections_json_path,
                 audio_filepath=audio_filepath,
-                style_params_json=args.style_params_json,
+                style_params_json=effective_style_params_json,
                 render_video=not args.no_video,
                 logger=logger,
             )
@@ -1002,7 +1011,15 @@ async def async_main():
                 )
 
                 # Resolve audio path for current working directory (we've os.chdir'd into track_dir)
-                resolved_audio_filepath = _resolve_path_for_cwd(audio_filepath, track_dir)
+                resolved_audio_filepath = resolve_vocals_mix_audio(
+                    separated_audio=separated_audio,
+                    original_audio=_resolve_path_for_cwd(audio_filepath, track_dir),
+                    output_dir=".",  # we're in track_dir
+                    artist_title=f"{sanitized_artist} - {sanitized_title}",
+                    vocals_volume=args.vocals_volume,
+                    logger=logger,
+                    resolve_path=lambda p: _resolve_path_for_cwd(p, track_dir),
+                )
 
                 reviewed_result, padded_audio_path, padding_added, padding_seconds = countdown_processor.process(
                     correction_result=reviewed_result,
@@ -1031,7 +1048,7 @@ async def async_main():
                 output_config = OutputConfig(
                     output_dir=lyrics_dir,
                     cache_dir=cache_dir,
-                    output_styles_json=args.style_params_json,
+                    output_styles_json=effective_style_params_json,
                     render_video=True,
                     generate_cdg=False,
                     generate_plain_text=False,

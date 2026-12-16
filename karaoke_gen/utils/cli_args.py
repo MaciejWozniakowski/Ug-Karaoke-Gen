@@ -18,6 +18,13 @@ def get_version() -> str:
         return "unknown"
 
 
+def _non_negative_float(value: str) -> float:
+    number = float(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {value}")
+    return number
+
+
 def create_parser(prog: str = "karaoke-gen") -> argparse.ArgumentParser:
     """
     Create the argument parser for karaoke-gen CLIs.
@@ -314,6 +321,16 @@ def create_parser(prog: str = "karaoke-gen") -> argparse.ArgumentParser:
         "--enable_txt",
         action="store_true",
         help="Optional: Enable TXT ZIP generation during finalisation. Example: --enable_txt",
+    )
+    finalise_group.add_argument(
+        "--vocals_volume",
+        type=_non_negative_float,
+        default=0.5,
+        help=(
+            "Optional: Volume of the original vocals in the '(With Vocals)' video, relative to the "
+            "original track: 1.0 keeps the original mix, 0.5 (fork default) is half volume, 0 leaves "
+            "only the instrumental. Example: --vocals_volume 0.4"
+        ),
     )
     finalise_group.add_argument(
         "--all_videos",

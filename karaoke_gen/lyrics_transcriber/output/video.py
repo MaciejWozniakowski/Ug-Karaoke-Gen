@@ -245,6 +245,14 @@ class VideoGenerator:
                     os.remove(temp_ass_path)
                 except:
                     pass
+            # Don't leave a partial/empty video behind: later steps (and reruns) would
+            # mistake it for a finished render
+            if os.path.exists(output_path):
+                try:
+                    os.remove(output_path)
+                    self.logger.info(f"Removed incomplete video: {output_path}")
+                except OSError:
+                    pass
             raise
 
     def generate_preview_video(self, ass_path: str, audio_path: str, output_prefix: str) -> str:
@@ -443,8 +451,13 @@ class VideoGenerator:
             "-r", "30",  # Set frame rate to 30 fps
         ]
 
-        # Add hardware acceleration flags if available
-        cmd.extend(self.hwaccel_flags)
+        # Add hardware (CUDA) decoding flags if available, but not for a background image:
+        # "-hwaccel_output_format cuda" would decode the image into GPU memory, which the CPU
+        # "ass" subtitle filter can't read ("Error reinitializing filters! Function not
+        # implemented"). Decoding a single still image gains nothing from the GPU anyway;
+        # encoding still uses NVENC.
+        if not self.background_image:
+            cmd.extend(self.hwaccel_flags)
 
         # Input source (background)
         if self.background_image:

@@ -26,6 +26,18 @@ class LyricsProcessor:
         self.render_video = render_video
         self.subtitle_offset_ms = subtitle_offset_ms
 
+    @staticmethod
+    def _is_valid_video(path: str) -> bool:
+        """False for the 0-byte file a failed ffmpeg render leaves behind.
+
+        (The renderer now also deletes its partial output when ffmpeg fails, so a truncated
+        file can't be left over either.)
+        """
+        try:
+            return os.path.getsize(path) > 0
+        except OSError:
+            return True  # can't tell; leave it to the existing-file logic
+
     def _detect_countdown_padding_from_lrc(self, lrc_filepath):
         """
         Detect if countdown padding was applied by checking for countdown text in the LRC file.
@@ -296,6 +308,12 @@ class LyricsProcessor:
         lyrics_dir = os.path.join(track_output_dir, "lyrics")
         lyrics_video_path = os.path.join(lyrics_dir, f"{sanitized_artist} - {sanitized_title} (With Vocals).mkv")
         lyrics_lrc_path = os.path.join(lyrics_dir, f"{sanitized_artist} - {sanitized_title} (Karaoke).lrc")
+
+        # A failed render can leave an empty/broken video behind; it must not count as done
+        for video_path in (parent_video_path, lyrics_video_path):
+            if os.path.exists(video_path) and not self._is_valid_video(video_path):
+                self.logger.warning(f"Removing broken video from an earlier failed run: {video_path}")
+                os.remove(video_path)
 
         # If files exist in parent directory, return early (but detect countdown padding first)
         if os.path.exists(parent_video_path) and os.path.exists(parent_lrc_path):

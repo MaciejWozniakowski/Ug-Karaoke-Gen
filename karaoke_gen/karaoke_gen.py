@@ -29,6 +29,7 @@ from .audio_processor import AudioProcessor
 from .lyrics_processor import LyricsProcessor
 from .video_generator import VideoGenerator
 from .video_background_processor import VideoBackgroundProcessor
+from .vocal_mix import resolve_vocals_mix_audio
 from .audio_fetcher import create_audio_fetcher, AudioFetcherError, NoResultsError, UserCancelledError
 
 # Import lyrics_transcriber components for post-review countdown and video rendering
@@ -78,6 +79,7 @@ class KaraokePrep:
         # (original full mix, transcription runs in parallel with separation).
         transcribe_from="vocals",
         transcription_dereverb_model="dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
+        vocals_volume=1.0,
         # Style Configuration
         style_params_json=None,
         style_overrides=None,
@@ -147,6 +149,8 @@ class KaraokePrep:
         if transcription_dereverb_model and str(transcription_dereverb_model).lower() == "none":
             transcription_dereverb_model = None
         self.transcription_dereverb_model = transcription_dereverb_model
+        # Volume of the original vocals in the "(With Vocals)" video (1.0 = untouched mix)
+        self.vocals_volume = vocals_volume
         self.model_file_dir = model_file_dir # Passed to AudioProcessor
 
         # Style Config - Keep needed ones
@@ -769,8 +773,16 @@ class KaraokePrep:
                     correction_result = CorrectionResult.from_dict(corrections_data)
                     self.logger.info(f"Loaded CorrectionResult with {len(correction_result.corrected_segments)} segments")
 
-                    # Get the audio file path
-                    audio_path = processed_track["input_audio_wav"]
+                    # Get the audio file path: the original track, or the instrumental with the
+                    # vocals turned down when --vocals_volume is below 1
+                    audio_path = resolve_vocals_mix_audio(
+                        separated_audio=processed_track.get("separated_audio"),
+                        original_audio=processed_track["input_audio_wav"],
+                        output_dir=track_output_dir,
+                        artist_title=artist_title,
+                        vocals_volume=self.vocals_volume,
+                        logger=self.logger,
+                    )
 
                     # Add countdown intro if needed (songs that start within 3 seconds)
                     self.logger.info("Processing countdown intro (if needed)...")

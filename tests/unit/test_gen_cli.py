@@ -81,6 +81,7 @@ def mock_base_args():
         model_file_dir="/tmp/audio-separator-models", # Default value might vary
         transcribe_from="vocals",
         transcription_dereverb_model="dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
+        vocals_volume=0.5,
         existing_instrumental=None,
         instrumental_format="flac",
         lyrics_artist=None,
@@ -1109,3 +1110,30 @@ async def test_custom_instrumental_missing_file_exits(mock_kprep_class, mock_isf
 
     # Should exit with code 1 (error)
     assert exc_info.value.code == 1
+
+
+@patch("karaoke_gen.utils.gen_cli.KaraokePrep")
+@patch("karaoke_gen.utils.gen_cli.KaraokeFinalise")
+@patch("karaoke_gen.utils.gen_cli.os.chdir")
+@patch("karaoke_gen.utils.gen_cli.os.path.exists", return_value=True)
+@patch("karaoke_gen.utils.gen_cli.run_combined_review", return_value=("selected_instrumental.flac", None, False))
+async def test_review_uses_style_file_with_overrides(mock_run_review, mock_exists, mock_chdir, mock_kfinalise, mock_kprep_class, mock_base_args):
+    """--style_override values (e.g. karaoke.background_image) live in KaraokePrep's merged
+    style file; the review and post-review render must use it, not the raw --style_params_json."""
+    mock_base_args.args = ["Artist", "Title"]
+    mock_base_args.style_params_json = None
+    mock_base_args.style_override = ["karaoke.background_image=/covers/bg.jpg"]
+
+    mock_kprep_instance = MagicMock()
+    mock_kprep_instance.style_params_json = "/tmp/merged_styles.json"
+    mock_kprep_class.return_value = mock_kprep_instance
+    mock_kprep_instance.process = AsyncMock(return_value=[MOCK_PREP_TRACK])
+    mock_kfinalise.return_value.process = MagicMock(return_value=MOCK_FINAL_TRACK)
+
+    with patch("karaoke_gen.utils.gen_cli.argparse.ArgumentParser") as mock_parser:
+        mock_parser.return_value.parse_args.return_value = mock_base_args
+        await gen_cli.async_main()
+
+    mock_run_review.assert_called_once()
+    assert mock_run_review.call_args.kwargs["style_params_json"] == "/tmp/merged_styles.json"
+    assert mock_kprep_class.call_args.kwargs["style_overrides"] == {"karaoke.background_image": "/covers/bg.jpg"}
